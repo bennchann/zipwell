@@ -1,0 +1,91 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: write
+
+concurrency: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      # Building everything from nothing takes a quarter of an hour
+      - uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target/release
+          key: windows-${{ hashFiles('Cargo.lock', 'vendor/**') }}-${{ github.run_id }}
+          restore-keys: windows-${{ hashFiles('Cargo.lock', 'vendor/**') }}-
+      - name: Tools
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) { choco install zstandard -y --no-progress }
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+          "${env:ProgramFiles(x86)}\NSIS" >> $env:GITHUB_PATH
+      - name: Test
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:PYTHONUTF8 = "1"
+          python -I tests/make_fixtures.py target/fixtures
+          if ($LASTEXITCODE) { exit 1 }
+          cargo test --release --locked
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Build the installers
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          "VERSION=$version" >> $env:GITHUB_ENV
+          python installer/make_licenses.py installer/licenses.txt
+          if ($LASTEXITCODE) { exit 1 }
+          function Setup($exe, $out) {
+            Push-Location installer
+            makensis -V2 "-DVERSION=$version" "-DEXE=$exe" "-DOUT=$out" zipwell.nsi
+            if ($LASTEXITCODE) { exit 1 }
+            Pop-Location
+          }
+          # Only for the update test: a copy that looks for updates on this machine
+          $env:ZIPWELL_TEST_FEED = "http://127.0.0.1:8099/latest"
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit 1 }
+          Setup "..\target\release\zipwell.exe" "..\target\Old-Setup.exe"
+          Remove-Item Env:\ZIPWELL_TEST_FEED
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit 1 }
+          if (Select-String -Path target\release\zipwell.exe -Pattern "127.0.0.1:8099" -Quiet) { throw "test copy" }
+          Setup "..\target\release\zipwell.exe" "..\target\Zipwell-Setup.exe"
+      # Also when a later step fails, so that the next try is quick
+      - uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target/release
+          key: windows-${{ hashFiles('Cargo.lock', 'vendor/**') }}-${{ github.run_id }}
+      - name: Install, use, update and uninstall
+        run: tests\windows.ps1 $env:VERSION "$pwd\target\Zipwell-Setup.exe" "$pwd\target\Old-Setup.exe"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Zipwell-Setup
+          path: target/Zipwell-Setup.exe
+      - name: Publish if this version is new
+        if: github.event_name == 'push'
+        run: |
+          gh release view "v$env:VERSION" *> $null
+          if ($LASTEXITCODE -eq 0) { "v$env:VERSION is already published"; exit 0 }
+          gh release create "v$env:VERSION" target/Zipwell-Setup.exe --target $env:GITHUB_SHA --title "Zipwell $env:VERSION" --generate-notes
