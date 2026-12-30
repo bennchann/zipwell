@@ -25,7 +25,7 @@ jobs:
         with:
           python-version: "3.13"
       # Building everything from nothing takes a quarter of an hour
-      - uses: actions/cache@v5
+      - uses: actions/cache/restore@v5
         with:
           path: |
             ~/.cargo/registry
@@ -70,6 +70,13 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           if (Select-String -Path target\release\zipwell.exe -Pattern "127.0.0.1:8099" -Quiet) { throw "test copy" }
           Setup "..\target\release\zipwell.exe" "..\target\Zipwell-Setup.exe"
+      # Also when a later step fails, so that the next try is quick
+      - uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target/release
+          key: windows-${{ hashFiles('Cargo.lock', 'vendor/**') }}-${{ github.run_id }}
       - name: Install, use, update and uninstall
         run: tests\windows.ps1 $env:VERSION "$pwd\target\Zipwell-Setup.exe" "$pwd\target\Old-Setup.exe"
       - uses: actions/upload-artifact@v7

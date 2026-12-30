@@ -18,6 +18,7 @@ function Settle($what, $test) {
   while (-not (& $test)) {
     if ((Get-Date) -gt $end) {
       Get-ChildItem $app, $data -Recurse -ErrorAction SilentlyContinue | Out-Host
+      Get-Process Zipwell -ErrorAction SilentlyContinue | Format-Table Id, MainWindowTitle, Responding | Out-Host
       Get-Content "$data\update-error.txt" -ErrorAction SilentlyContinue | Out-Host
       throw "Failed: $what"
     }
@@ -37,8 +38,10 @@ $work = "$env:RUNNER_TEMP\use it"
 New-Item -ItemType Directory $work | Out-Null
 Copy-Item target\fixtures\one-folder.zip "$work\my zip.zip"
 Set-Content "$work\my zip.zip" -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3`r`nHostUrl=https://example.com/a.zip"
+# This machine has no OpenGL, so the first copy hands over to one that uses Direct3D
 Run $exe "`"$work\my zip.zip`"" | Out-Null
-Check ((Get-ChildItem "$work\report" -Recurse -File).Count -eq 300) "extracts by itself and closes"
+Settle "extracts by itself" { (Get-ChildItem "$work\report" -Recurse -File -ErrorAction SilentlyContinue).Count -eq 300 }
+Settle "closes by itself" { -not (Get-Process Zipwell -ErrorAction SilentlyContinue) }
 $mark = Get-Content "$work\report\part5\file250.txt" -Stream Zone.Identifier -Raw
 Check ($mark -match "ZoneId=3" -and $mark -notmatch "example") "files keep the download mark"
 
@@ -49,11 +52,11 @@ $feed = Start-Process python "tests\update_feed.py 8099 `"$Setup`" 99.0.0" -Pass
 Start-Sleep 2
 '{"open_folder":false}' | Set-Content "$data\settings.json"
 Remove-Item "$data\last-check" -ErrorAction SilentlyContinue
-$window = Start-Process $exe -PassThru
+Start-Process $exe
+Settle "window opens" { Get-Process Zipwell -ErrorAction SilentlyContinue | Where-Object MainWindowTitle -eq "Zipwell" }
 Settle "downloads the update" { Test-Path "$data\update\Zipwell-Setup.exe" }
 Start-Sleep 5
-Check (-not $window.HasExited -and (Get-FileHash $exe).Hash -ne $new) "waits while the window is open"
-# Without OpenGL the first copy starts another one, so close by name
+Check ((Get-Process Zipwell | Where-Object MainWindowTitle -eq "Zipwell") -and (Get-FileHash $exe).Hash -ne $new) "waits while the window is open"
 Get-Process Zipwell | Where-Object MainWindowTitle | ForEach-Object { $_.CloseMainWindow() | Out-Null }
 Settle "updates itself after closing" { (Test-Path $exe) -and (Get-FileHash $exe).Hash -eq $new }
 Settle "background copy ends" { -not (Get-Process Zipwell -ErrorAction SilentlyContinue) }
